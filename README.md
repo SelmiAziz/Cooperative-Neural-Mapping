@@ -169,3 +169,90 @@ git add src/ main.py requirements.txt README.md && git commit -m "Update project
 ## Project Status
 
 Under active development.
+
+## Local Setup — Step-by-Step Guide
+
+### Step 1 — Clone the repository
+
+```bash
+git clone https://github.com/SelmiAziz/Cooperative-Neural-Mapping.git
+cd Cooperative-Neural-Mapping
+```
+
+### Step 2 — Create the virtual environment
+
+```bash
+python3 -m venv .venv
+```
+
+### Step 3 — Activate the virtual environment
+
+```bash
+source .venv/bin/activate
+```
+
+The terminal should now display `(.venv)`.
+
+### Step 4 — Upgrade pip
+
+```bash
+python -m pip install --upgrade pip
+```
+
+### Step 5 — Install project dependencies
+
+```bash
+pip install -r requirements.txt
+```
+
+### Step 6 — Install the project package
+
+```bash
+pip install -e .
+```
+
+### Step 7 — Run the pipeline
+
+```bash
+python main.py
+```
+
+The Replica dataset will be downloaded automatically if a complete
+archive is not already available.
+
+### Step 8 — Verify the dataset
+
+```bash
+ls -lh data/
+```
+
+Expected file: `Replica.zip` (approximately 12.44 GB).
+
+### Step 9 — Deactivate the virtual environment
+
+```bash
+deactivate
+```
+
+## Run the Pipeline Again
+
+From the repository directory:
+
+```bash
+source .venv/bin/activate && python main.py
+```
+
+## Update and Run the Pipeline
+
+```bash
+git pull && source .venv/bin/activate && pip install -r requirements.txt && pip install -e . && python main.py
+```
+
+## Complete Installation — Single Command
+
+For new users who want to install and execute everything at once:
+
+```bash
+git clone https://github.com/SelmiAziz/Cooperative-Neural-Mapping.git && cd Cooperative-Neural-Mapping && python3 -m venv .venv && source .venv/bin/activate && python -m pip install --upgrade pip && pip install -r requirements.txt && pip install -e . && python main.py
+```
+
