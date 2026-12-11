@@ -1,6 +1,6 @@
 # Cooperative Neural Implicit Mapping with Hash Grids
 
-**Sapienza University of Rome — Project 12, Variant A**
+**Sapienza University of Rome — Project 12**
 
 ## Local Execution (Ubuntu)
 
