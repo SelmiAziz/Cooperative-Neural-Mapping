@@ -221,3 +221,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local data and outputs
+/data/
+/checkpoints/
+/results/
+/.venv/
