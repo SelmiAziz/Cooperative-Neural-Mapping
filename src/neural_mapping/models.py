@@ -15,14 +15,15 @@ SH_COEFS = [
 
 def get_auxillary_inputs(rays: torch.Tensor) -> torch.Tensor:
     # polynomials borrowed from https://en.wikipedia.org/wiki/Table_of_spherical_harmonics#Real_spherical_harmonics
-    b = poses.shape[0]
-    phi = torch.atan2(rays[:, 0], rays[:, 1])
-    theta = torch.asin(torch.linalg.vector_norm(rays[:, :2], p=2, dim=-1) / rays[:, 2])
+    rays = -rays  # we want outgoing direction (not in-place: caller's tensor stays intact)
+    rays = rays / torch.linalg.vector_norm(rays, dim=-1, keepdim=True)
+    phi = torch.atan2(rays[:, 1], rays[:, 0])
+    theta = torch.acos(rays[:, 2].clamp(-1., 1.))
     x = rays[:, 0]
     y = rays[:, 1]
     z = rays[:, 2]
     return torch.stack([
-        torch.full(b, SH_COEFS[0]),
+        torch.full((len(rays),), SH_COEFS[0], device=rays.device),
 
         torch.sin(theta) * torch.sin(phi) * SH_COEFS[1],
         torch.cos(theta) * SH_COEFS[1],
@@ -30,7 +31,7 @@ def get_auxillary_inputs(rays: torch.Tensor) -> torch.Tensor:
 
         torch.sin(theta) ** 2 * torch.sin(2 * phi) * np.sqrt(3) * SH_COEFS[2],
         torch.sin(2 * theta) * torch.sin(phi) * np.sqrt(3) * SH_COEFS[2],
-        (3 * torch.cos(theta) - 1) * SH_COEFS[2],
+        (3 * torch.cos(theta) ** 2 - 1) * SH_COEFS[2],
         torch.sin(2 * theta) * torch.cos(phi) * np.sqrt(3) * SH_COEFS[2],
         torch.sin(theta) ** 2 * torch.cos(2 * phi) * np.sqrt(3) * SH_COEFS[2],
 
@@ -44,6 +45,23 @@ def get_auxillary_inputs(rays: torch.Tensor) -> torch.Tensor:
     ], dim=-1)
 
 
+class _TruncExp(torch.autograd.Function):
+    """exp with gradient clamped for stability, density activation used in instant-ngp"""
+    @staticmethod
+    def forward(ctx, x):
+        ctx.save_for_backward(x)
+        return torch.exp(x)
+
+    @staticmethod
+    def backward(ctx, grad):
+        x, = ctx.saved_tensors
+        return grad * torch.exp(x.clamp(max=15))
+
+
+def trunc_exp(x: torch.Tensor) -> torch.Tensor:
+    return _TruncExp.apply(x)
+
+
 class NGPWithHashEncoding(nn.Module):
     def __init__(
         self,
@@ -55,7 +73,7 @@ class NGPWithHashEncoding(nn.Module):
         scale_hidden_layers: int = 2,
         scale_neurons_per_layer: int = 64,
         colors_hidden_layers: int = 2,
-        colors_neurons_per_layer: int = 2,
+        colors_neurons_per_layer: int = 64,
         bottleneck_dim: int = 16,
         seed: int = 2137,
     ):
@@ -93,14 +111,16 @@ class NGPWithHashEncoding(nn.Module):
                 "otype": "FullyFusedMLP",
                 "activation": "ReLU",
                 "output_activation": "None",
-                "n_neurons": scale_neurons_per_layer,
-                "n_hidden_layers": scale_hidden_layers
+                "n_neurons": colors_neurons_per_layer,
+                "n_hidden_layers": colors_hidden_layers
             }
         )
 
-    def forward(self, x, rays):
+    def forward(self, x, rays, samples_per_ray: int):
         enc = self.encoder(x)
         b = self.scale_network(enc)
         aux = get_auxillary_inputs(rays)
+        aux = aux.repeat_interleave(samples_per_ray, dim=0)
         colors = self.color_network(torch.cat([b, aux], dim=-1))
-        return b[:, 0], colors
+        density = trunc_exp(b[:, 0].float())
+        return density, torch.sigmoid(colors.float())

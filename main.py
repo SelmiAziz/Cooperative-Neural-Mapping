@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parent
 DATA_DIR = ROOT / "data"
 SCENE = "office0"
 SEED = 2137
-EPOCHS = 1000
+EPOCHS = 5
 DEVICE = 'cuda'
 
 
@@ -25,13 +25,13 @@ def main():
 
     print("\n[1] Dataset preparation")
     ds_path = download_replica(DATA_DIR)
-    ds_train, ds_eval = train_eval_sets(ds_path / SCENE)
+    ds_train, ds_eval, scene_norm = train_eval_sets(ds_path / SCENE)
     dl_train = DataLoader(ds_train, 1, shuffle=True)
     dl_eval = DataLoader(ds_eval, 1)
     net = NGPWithHashEncoding().to(DEVICE)
     train(net, dl_train, EPOCHS, get_cam_params(ds_path), device=DEVICE)
 
-    print(f"Dataset: {zip_path}")
+    print(f"Dataset: {ds_path}")
     print("\nPipeline completed successfully!")
 
 

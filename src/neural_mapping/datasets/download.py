@@ -13,8 +13,11 @@ def download_replica(data_dir):
     zip_path = data_dir / "Replica.zip"
     unpacked_path = data_dir / "Replica"
 
-    if not zip_path.exists() or not zip_path.stat().st_size == EXPECTED_SIZE :
+    if unpacked_path.exists():
+        print("Dataset already available.")
+        return unpacked_path
 
+    if not zip_path.exists() or zip_path.stat().st_size != EXPECTED_SIZE:
         print("Downloading Replica dataset...")
 
         gdown.download(
@@ -27,9 +30,9 @@ def download_replica(data_dir):
             raise RuntimeError("Dataset download incomplete.")
 
         print("Download completed.")
-    if not unpacked_path.exists():
-        print("Unpacking...")
-        with zipfile.ZipFile(zip_path, 'r') as zip_ref:
-            zip_ref.extractall(data_dir)
+
+    print("Unpacking...")
+    with zipfile.ZipFile(zip_path, 'r') as zip_ref:
+        zip_ref.extractall(data_dir)
 
     return unpacked_path
