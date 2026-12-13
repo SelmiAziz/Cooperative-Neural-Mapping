@@ -227,3 +227,5 @@ __marimo__/
 /checkpoints/
 /results/
 /.venv/
+
+uv.lock

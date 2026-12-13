@@ -3,3 +3,7 @@ Pillow
 matplotlib
 pytest
 gdown
+torch
+tqdm
+# tinycudann-2.0-cp313-cp313-linux_x86_64.whl
+pillow
