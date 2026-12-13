@@ -3,3 +3,6 @@ Pillow
 matplotlib
 pytest
 gdown
+torch
+tqdm
+pillow

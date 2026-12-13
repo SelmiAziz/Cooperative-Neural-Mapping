@@ -75,3 +75,18 @@ Open the notebook and run all cells.
 No manual dataset download, Google Drive mount or source code
 modification is required.
 
+## tinycudann installation
+If you use newer python/torch official installation method is broken and i needed to patch it.
+### on colab:
+```
+!gdown https://drive.google.com/uc?id=1rKdFFZdvjzwxPweHXL2gqqZH-2F0JZbU
+```
+and then:
+```
+!pip install tinycudann-2.0-cp313-cp313-linux_x86_64.whl
+```
+### on local machine: use this crazy, claude generated script inside your env
+```bash
+./scripts/build_torch_wheel.sh
+```
+
