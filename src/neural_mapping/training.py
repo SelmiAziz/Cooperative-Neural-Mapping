@@ -5,6 +5,8 @@ from tqdm import trange, tqdm
 from neural_mapping.datasets.sampling import sample_rays, ray_marching, sample_image_at_rays
 from typing import List
 import random
+from pathlib import Path
+from neural_mapping.checkpoint import save_checkpoint, load_checkpoint
 
 
 def train(
@@ -14,7 +16,9 @@ def train(
     cam_config: dict,
     lr: float = 0.001,
     seed: int = 2137,
-    device: str = 'cuda'
+    device: str = 'cuda',
+    checkpoint_path=None,
+    resume: bool = False
     ) -> List[dict]:
     """
     trains net, returns metrics history
@@ -24,7 +28,20 @@ def train(
     optim = torch.optim.Adam(params=net.parameters(), lr=lr)
     net.train()
     hist = []
-    for e in (tr:=trange(epochs)):
+    start_epoch = 0
+
+    # Load previous checkpoint
+    if resume:
+        if checkpoint_path is None:
+            raise ValueError("Checkpoint path is required")
+
+        if not Path(checkpoint_path).exists():
+            raise FileNotFoundError(checkpoint_path)
+
+        start_epoch, hist = load_checkpoint(net, optim, checkpoint_path, device)
+        print(f"Resuming training from epoch {start_epoch}")
+
+    for e in (tr:=trange(start_epoch, epochs)):
         loss_acc = 0.
         for cam_pose, target_image in tqdm(train_data):
             cam_pose = cam_pose[0].to(device)
@@ -39,4 +56,9 @@ def train(
             optim.step()
         tr.set_description(f"Loss={loss_acc / len(train_data)}")
         hist.append({"epoch": e, "train_loss": loss_acc / len(train_data)})
+
+        # Save checkpoint after each epoch
+        if checkpoint_path is not None:
+            save_checkpoint(net, optim, e, hist, checkpoint_path)
+
     return hist

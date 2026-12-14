@@ -5,4 +5,6 @@ pytest
 gdown
 torch
 tqdm
-pillow
+scikit-image
+lpips
+torchvision
