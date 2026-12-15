@@ -180,19 +180,17 @@ class NGPWithHashEncoding(nn.Module):
     def forward_samples(
         self,
         x: torch.Tensor,
-        directions: torch.Tensor
+        directions: torch.Tensor,
+        ray_indices=None,
     ):
-        """
-        Evaluate density and color for packed samples.
-        Each sample has its own ray direction.
-        Used by occupancy-based ray marching.
-        """
-
         enc = self.encoder(x.float())
-
         b = self.scale_network(enc)
 
+        # Compute spherical harmonics once per ray.
         aux = get_auxillary_inputs(directions.float())
+
+        if ray_indices is not None:
+            aux = aux[ray_indices]
 
         colors = self.color_network(
             torch.cat([b, aux], dim=-1)

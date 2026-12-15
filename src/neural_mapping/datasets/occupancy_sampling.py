@@ -230,124 +230,118 @@ def sample_occupied_points(
     max_step=MAX_STEP_SIZE,
     cone_angle=CONE_ANGLE,
 ):
-
     directions = directions.float()
     cam_position = cam_position.float()
 
     origins = cam_position.reshape(1, 3).expand_as(directions)
 
     near, far, valid = ray_box_intersection(
-        origins,
-        directions
+        origins, directions
     )
 
-    t = near.clone()
+    ray_ids = torch.where(valid)[0]
 
-    active = torch.where(valid)[0]
-
-    all_points = []
-    all_ray_indices = []
-    all_deltas = []
-    all_distances = []
-
-    epsilon = 1e-6
-
-    while active.numel() > 0:
-
-        current_t = t[active]
-
-        ray_origins = origins[active]
-        ray_directions = directions[active]
-
-        points = (
-            ray_origins +
-            current_t[:, None] * ray_directions
-        )
-
-        occupied = grid.query(points)
-
-        # Adaptive step size
-        steps = (current_t * cone_angle).clamp(
-            min=min_step,
-            max=max_step
-        )
-
-        remaining = far[active] - current_t
-
-        steps = torch.minimum(steps, remaining)
-
-        # Distance to the next voxel boundary
-        voxel_distance = distance_to_next_voxel(
-            points,
-            ray_directions,
-            grid.resolution
-        )
-
-        # Keep samples inside the current occupied voxel
-        sample_steps = torch.minimum(
-            steps,
-            voxel_distance.clamp_min(epsilon)
-        )
-
-        # Save samples from occupied cells
-        occupied_rays = active[occupied]
-
-        occupied_steps = sample_steps[occupied]
-
-        midpoints = (
-            current_t[occupied] +
-            occupied_steps / 2.0
-        )
-
-        sampled_points = (
-            origins[occupied_rays] +
-            midpoints[:, None] * directions[occupied_rays]
-        )
-
-        all_points.append(sampled_points)
-        all_ray_indices.append(occupied_rays)
-        all_deltas.append(occupied_steps)
-        all_distances.append(midpoints)
-
-        # Empty space skipping
-        skip_steps = voxel_distance + epsilon
-
-        advances = torch.where(
-            occupied,
-            sample_steps,
-            skip_steps
-        )
-
-        t[active] += advances.clamp_min(epsilon)
-
-        active = active[t[active] < far[active]]
-
-    if not all_points:
-
+    if ray_ids.numel() == 0:
+        empty = directions.new_empty(0)
         return (
             directions.new_empty((0, 3)),
-            torch.empty(
-                0,
-                dtype=torch.long,
-                device=directions.device
-            ),
-            directions.new_empty(0),
-            directions.new_empty(0)
+            ray_ids,
+            empty,
+            empty,
         )
 
-    points = torch.cat(all_points)
-    ray_indices = torch.cat(all_ray_indices)
-    deltas = torch.cat(all_deltas)
-    distances = torch.cat(all_distances)
+    near = near[ray_ids]
+    far = far[ray_ids]
 
-    # Stable sorting preserves the sample order along each ray
-    order = torch.argsort(ray_indices, stable=True)
+    # Vectorized adaptive sampling.
+    # No iterative Python ray traversal.
+    n_steps = math.ceil(math.sqrt(3) / min_step) + 2
+
+    k = torch.arange(
+        n_steps,
+        device=directions.device,
+        dtype=torch.float32,
+    )[None, :]
+
+    if cone_angle > 0:
+        transition = min_step / cone_angle
+
+        linear_count = torch.ceil(
+            (transition - near).clamp_min(0) / min_step
+        )
+
+        linear_end = near + linear_count * min_step
+
+        adaptive_start = linear_end.clamp_min(min_step)
+
+        growth = math.log1p(cone_angle)
+
+        cap_distance = max_step / cone_angle
+
+        cap_count = torch.ceil(
+            (
+                torch.log(
+                    (cap_distance / adaptive_start).clamp_min(1)
+                ) / growth
+            )
+        )
+
+        adaptive_k = (k - linear_count[:, None]).clamp_min(0)
+
+        exponential_k = torch.minimum(
+            adaptive_k, cap_count[:, None]
+        )
+
+        exponential_t = (
+            adaptive_start[:, None]
+            * torch.exp(exponential_k * growth)
+        )
+
+        capped_t = (
+            exponential_t
+            + (adaptive_k - cap_count[:, None]).clamp_min(0)
+            * max_step
+        )
+
+        t = torch.where(
+            k < linear_count[:, None],
+            near[:, None] + k * min_step,
+            capped_t,
+        )
+    else:
+        t = near[:, None] + k * min_step
+
+    steps = (t * cone_angle).clamp(
+        min=min_step,
+        max=max_step,
+    )
+
+    steps = torch.minimum(
+        steps,
+        (far[:, None] - t).clamp_min(0),
+    )
+
+    distances = t + steps * 0.5
+
+    points = (
+        origins[ray_ids, None, :]
+        + directions[ray_ids, None, :]
+        * distances[..., None]
+    )
+
+    mask = (
+        (t < far[:, None])
+        & (steps > 0)
+        & grid.query(points)
+    )
+
+    packed_ray_ids = ray_ids[:, None].expand_as(mask)[mask]
 
     return (
-        points[order],
-        ray_indices[order],
-        deltas[order],
-        distances[order]
+        points[mask],
+        packed_ray_ids,
+        steps[mask],
+        distances[mask],
     )
 
 
