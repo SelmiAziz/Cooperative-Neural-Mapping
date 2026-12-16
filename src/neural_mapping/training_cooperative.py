@@ -171,6 +171,7 @@ def train_cooperative(
                     reduction_percent = (1.0 - avg_samples_per_ray / 1024.0) * 100.0
                     record = {
                         "epoch": ep_idx,
+                        "train_loss": epoch_mse[i] / n_batches,
                         "loss": epoch_mse[i] / n_batches,
                         "mse_loss": epoch_mse[i] / n_batches,
                         "consensus_loss": epoch_cons[i] / n_batches,
