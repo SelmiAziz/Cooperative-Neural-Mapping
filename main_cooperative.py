@@ -160,10 +160,9 @@ def main() -> None:
     cam_config = get_cam_params(ds_path)
 
     partitioned = partition_replica_dataset(
-        ds_path / args.scene,
+        scene_path=ds_path / args.scene,
         num_robots=args.num_robots,
-        eval_fraction=0.05,
-        seed=args.seed,
+        eval_frac=0.05,
         boundary_window=args.boundary_window,
     )
 
@@ -215,7 +214,7 @@ def main() -> None:
 
     # 3. Cooperative training
     print("\n[3] Cooperative consensus training")
-    start_time, start_mem = start_measurement(args.device)
+    train_start = start_measurement(args.device)
     per_robot_hist, consensus_hist = train_cooperative(
         models=models,
         train_loaders=train_loaders,
@@ -231,11 +230,11 @@ def main() -> None:
         rays_per_iteration=args.rays_per_iteration,
         sync_every=args.sync_every,
     )
-    train_metrics = stop_measurement(start_time, start_mem, args.device)
+    train_metrics = stop_measurement(train_start, args.device)
 
     for i in range(args.num_robots):
         model_metrics = measure_model(models[i])
-        plot_training_loss(per_robot_hist[i], robot_result_dirs[i] / "training_loss.png")
+        plot_training_loss(per_robot_hist[i], robot_result_dirs[i])
         save_metrics(
             {
                 "robot_id": i,
@@ -246,13 +245,10 @@ def main() -> None:
                 "training": train_metrics,
                 "history": per_robot_hist[i],
             },
-            robot_result_dirs[i] / "metrics.json",
+            robot_result_dirs[i],
         )
 
-    plot_multi_robot_training_loss(
-        per_robot_hist,
-        results_base / "training_loss_all_robots.png",
-    )
+    plot_multi_robot_training_loss(per_robot_hist, results_base)
     plot_consensus_convergence(
         consensus_hist,
         results_base / "consensus_convergence.png",
@@ -263,14 +259,14 @@ def main() -> None:
     print("\n[4] Cross-robot & boundary evaluation")
     eval_summary = evaluate_independent(
         models=models,
+        occupancy_grids=occupancy_grids,
         partitioned=partitioned,
         cam_config=cam_config,
-        results_dir=results_base,
-        device=args.device,
-        max_eval_images=args.max_eval_images,
+        max_images_per_robot=args.max_eval_images,
+        max_boundary_images=args.max_eval_images,
         chunk_size=args.chunk_size,
+        device=args.device,
         sampling_mode=args.sampling_mode,
-        occupancy_grids=occupancy_grids,
     )
     save_independent_evaluation(eval_summary, results_base)
 
@@ -290,7 +286,12 @@ def main() -> None:
         ),
         "training": train_metrics,
         "consensus_history": consensus_hist,
-        "evaluation": eval_summary,
+        "evaluation": {
+            "matrices": eval_summary["matrices"],
+            "aggregate": eval_summary["aggregate"],
+            "selected_eval_frames": eval_summary["selected_eval_frames"],
+            "selected_boundary_frames": eval_summary["selected_boundary_frames"],
+        },
     }
     with open(results_base / "metrics.json", "w") as f:
         json.dump(overall, f, indent=2)
