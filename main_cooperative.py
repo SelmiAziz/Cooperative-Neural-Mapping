@@ -172,7 +172,7 @@ def main() -> None:
     ]
     for part in partitioned.robots:
         print(
-            f"  Robot {part.robot_id}: frames [{part.start_idx}..{part.end_idx}) | "
+            f"  Robot {part.robot_id}: frames [{part.segment_start}..{part.segment_end}) | "
             f"train={len(part.train_dataset)} | eval={len(part.eval_dataset)}"
         )
     print(f"  Boundary eval frames: {len(partitioned.boundary_indices)}")
