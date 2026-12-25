@@ -40,8 +40,15 @@ EPOCHS = 5
 DEVICE = "cuda"
 RESUME = False
 
+# Dataset configuration
+EVAL_FRAC = 0.3
+SPLIT_MODE = "uniform_spaced"
+
+# Evaluation configuration
 MAX_EVAL_IMAGES = 5
 CHUNK_SIZE = 1024
+
+# Training configuration
 RAYS_PER_ITERATION = 1000
 
 # Available modes: "uniform", "occupancy"
@@ -57,14 +64,17 @@ def main():
     if SAMPLING_MODE not in ("uniform", "occupancy"):
         raise ValueError("Invalid sampling mode")
 
-    checkpoint_dir = ROOT / "checkpoints" / SAMPLING_MODE
-    results_dir = ROOT / "results" / SAMPLING_MODE
+    checkpoint_dir = ROOT / "checkpoints" / SAMPLING_MODE / SPLIT_MODE
+    results_dir = ROOT / "results" / SAMPLING_MODE / SPLIT_MODE
 
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
     results_dir.mkdir(parents=True, exist_ok=True)
 
     print("=== Cooperative Neural Mapping ===")
+    print(f"Scene: {SCENE}")
     print(f"Sampling mode: {SAMPLING_MODE}")
+    print(f"Dataset split: {SPLIT_MODE}")
+    print(f"Evaluation fraction: {EVAL_FRAC}")
 
     # Dataset preparation
     print("\n[1] Dataset preparation")
@@ -72,7 +82,9 @@ def main():
     ds_path = download_replica(DATA_DIR)
 
     ds_train, ds_eval, scene_norm = train_eval_sets(
-        ds_path / SCENE
+        ds_path / SCENE,
+        eval_frac=EVAL_FRAC,
+        mode=SPLIT_MODE
     )
 
     cam_config = get_cam_params(ds_path)
@@ -226,12 +238,15 @@ def main():
     metrics = {
         "configuration": {
             "scene": SCENE,
+            "split_mode": SPLIT_MODE,
+            "eval_fraction": EVAL_FRAC,
             "seed": SEED,
             "epochs": EPOCHS,
             "resume": RESUME,
             "sampling": SAMPLING_MODE,
             "training_images": len(ds_train),
             "available_evaluation_images": len(ds_eval),
+            "max_eval_images": MAX_EVAL_IMAGES,
             "rays_per_iteration": RAYS_PER_ITERATION,
             "chunk_size": CHUNK_SIZE,
             "gpu": torch.cuda.get_device_name(0)
