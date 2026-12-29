@@ -227,5 +227,6 @@ __marimo__/
 /checkpoints/
 /results/
 /.venv/
+/cooperative-mapping-workflow.html
 
 uv.lock
