@@ -1,7 +1,14 @@
+import argparse
 from pathlib import Path
 
 from neural_mapping.datasets.download import download_replica
-from neural_mapping.datasets.replica import get_cam_params, train_eval_sets
+from neural_mapping.datasets.replica import (
+    DEFAULT_EVAL_FRAC,
+    DEFAULT_GLOBAL_EVAL_IMAGES,
+    DEFAULT_SPLIT_MODE,
+    get_cam_params,
+    train_eval_sets,
+)
 from neural_mapping.datasets.occupancy_sampling import OccupancyGrid
 
 from neural_mapping.training import train
@@ -40,12 +47,12 @@ EPOCHS = 5
 DEVICE = "cuda"
 RESUME = False
 
-# Dataset configuration
-EVAL_FRAC = 0.3
-SPLIT_MODE = "uniform_spaced"
+# Dataset configuration (Dec 30 TA protocol: global 80/20 periodic split)
+EVAL_FRAC = DEFAULT_EVAL_FRAC
+SPLIT_MODE = DEFAULT_SPLIT_MODE
 
-# Evaluation configuration
-MAX_EVAL_IMAGES = 5
+# Evaluation configuration (shared global eval frames across all methods)
+MAX_EVAL_IMAGES = DEFAULT_GLOBAL_EVAL_IMAGES
 CHUNK_SIZE = 1024
 
 # Training configuration
@@ -55,26 +62,67 @@ RAYS_PER_ITERATION = 1000
 SAMPLING_MODE = "occupancy"
 
 
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Centralized Neural Implicit Mapping Baseline"
+    )
+    parser.add_argument("--scene", type=str, default=SCENE)
+    parser.add_argument("--epochs", type=int, default=EPOCHS)
+    parser.add_argument("--seed", type=int, default=SEED)
+    parser.add_argument("--device", type=str, default=DEVICE)
+    parser.add_argument("--resume", action="store_true", default=RESUME)
+    parser.add_argument(
+        "--sampling-mode",
+        type=str,
+        default=SAMPLING_MODE,
+        choices=("uniform", "occupancy"),
+    )
+    parser.add_argument("--eval-frac", type=float, default=EVAL_FRAC)
+    parser.add_argument(
+        "--split-mode",
+        type=str,
+        default=SPLIT_MODE,
+        choices=("periodic", "uniform_spaced", "tail", "uniform"),
+    )
+    parser.add_argument("--max-eval-images", type=int, default=MAX_EVAL_IMAGES)
+    parser.add_argument("--chunk-size", type=int, default=CHUNK_SIZE)
+    parser.add_argument("--rays-per-iteration", type=int, default=RAYS_PER_ITERATION)
+    return parser.parse_args()
+
+
 def main():
+    args = parse_args()
 
-    random.seed(SEED)
-    torch.manual_seed(SEED)
-    np.random.seed(SEED)
+    scene = args.scene
+    seed = args.seed
+    epochs = args.epochs
+    device = args.device
+    resume = args.resume
+    sampling_mode = args.sampling_mode
+    eval_frac = args.eval_frac
+    split_mode = args.split_mode
+    max_eval_images = args.max_eval_images
+    chunk_size = args.chunk_size
+    rays_per_iteration = args.rays_per_iteration
 
-    if SAMPLING_MODE not in ("uniform", "occupancy"):
+    random.seed(seed)
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+
+    if sampling_mode not in ("uniform", "occupancy"):
         raise ValueError("Invalid sampling mode")
 
-    checkpoint_dir = ROOT / "checkpoints" / SAMPLING_MODE / SPLIT_MODE
-    results_dir = ROOT / "results" / SAMPLING_MODE / SPLIT_MODE
+    checkpoint_dir = ROOT / "checkpoints" / sampling_mode / split_mode
+    results_dir = ROOT / "results" / sampling_mode / split_mode
 
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
     results_dir.mkdir(parents=True, exist_ok=True)
 
     print("=== Cooperative Neural Mapping ===")
-    print(f"Scene: {SCENE}")
-    print(f"Sampling mode: {SAMPLING_MODE}")
-    print(f"Dataset split: {SPLIT_MODE}")
-    print(f"Evaluation fraction: {EVAL_FRAC}")
+    print(f"Scene: {scene}")
+    print(f"Sampling mode: {sampling_mode}")
+    print(f"Dataset split: {split_mode}")
+    print(f"Evaluation fraction: {eval_frac}")
 
     # Dataset preparation
     print("\n[1] Dataset preparation")
@@ -82,9 +130,9 @@ def main():
     ds_path = download_replica(DATA_DIR)
 
     ds_train, ds_eval, scene_norm = train_eval_sets(
-        ds_path / SCENE,
-        eval_frac=EVAL_FRAC,
-        mode=SPLIT_MODE
+        ds_path / scene,
+        eval_frac=eval_frac,
+        mode=split_mode
     )
 
     cam_config = get_cam_params(ds_path)
@@ -101,16 +149,16 @@ def main():
     # Model initialization
     print("\n[2] Model initialization")
 
-    net = NGPWithHashEncoding().to(DEVICE)
+    net = NGPWithHashEncoding(seed=seed).to(device)
 
     model_metrics = measure_model(net)
 
     occupancy_grid = None
     occupancy_metrics = {}
 
-    if SAMPLING_MODE == "occupancy":
+    if sampling_mode == "occupancy":
 
-        occupancy_grid = OccupancyGrid().to(DEVICE)
+        occupancy_grid = OccupancyGrid().to(device)
 
         grid_bytes = sum(
             buffer.numel() * buffer.element_size()
@@ -132,23 +180,23 @@ def main():
     # Training
     print("\n[3] Centralized training")
 
-    start = start_measurement(DEVICE)
+    start = start_measurement(device)
 
     hist = train(
         net,
         dl_train,
-        EPOCHS,
+        epochs,
         cam_config,
-        device=DEVICE,
-        seed=SEED,
+        device=device,
+        seed=seed,
         checkpoint_path=checkpoint_dir / "latest_checkpoint.pt",
-        resume=RESUME,
-        sampling_mode=SAMPLING_MODE,
+        resume=resume,
+        sampling_mode=sampling_mode,
         occupancy_grid=occupancy_grid,
-        rays_per_iteration=RAYS_PER_ITERATION
+        rays_per_iteration=rays_per_iteration
     )
 
-    training_metrics = stop_measurement(start, DEVICE)
+    training_metrics = stop_measurement(start, device)
 
     # Sampling statistics
     total_samples = sum(
@@ -210,20 +258,20 @@ def main():
     # Evaluation
     print("\n[5] Evaluation")
 
-    start = start_measurement(DEVICE)
+    start = start_measurement(device)
 
     summary, frame_metrics, renders = evaluate(
         net,
         ds_eval,
         cam_config,
-        max_images=MAX_EVAL_IMAGES,
-        chunk_size=CHUNK_SIZE,
-        device=DEVICE,
-        sampling_mode=SAMPLING_MODE,
+        max_images=max_eval_images,
+        chunk_size=chunk_size,
+        device=device,
+        sampling_mode=sampling_mode,
         occupancy_grid=occupancy_grid
     )
 
-    evaluation_metrics = stop_measurement(start, DEVICE)
+    evaluation_metrics = stop_measurement(start, device)
 
     # Visualization
     print("\n[6] Visualization")
@@ -235,21 +283,27 @@ def main():
     # Save experimental metrics
     print("\n[7] Saving metrics")
 
+    gpu_name = (
+        torch.cuda.get_device_name(0)
+        if torch.device(device).type == "cuda" and torch.cuda.is_available()
+        else device
+    )
+
     metrics = {
         "configuration": {
-            "scene": SCENE,
-            "split_mode": SPLIT_MODE,
-            "eval_fraction": EVAL_FRAC,
-            "seed": SEED,
-            "epochs": EPOCHS,
-            "resume": RESUME,
-            "sampling": SAMPLING_MODE,
+            "scene": scene,
+            "split_mode": split_mode,
+            "eval_fraction": eval_frac,
+            "seed": seed,
+            "epochs": epochs,
+            "resume": resume,
+            "sampling": sampling_mode,
             "training_images": len(ds_train),
             "available_evaluation_images": len(ds_eval),
-            "max_eval_images": MAX_EVAL_IMAGES,
-            "rays_per_iteration": RAYS_PER_ITERATION,
-            "chunk_size": CHUNK_SIZE,
-            "gpu": torch.cuda.get_device_name(0)
+            "max_eval_images": max_eval_images,
+            "rays_per_iteration": rays_per_iteration,
+            "chunk_size": chunk_size,
+            "gpu": gpu_name
         },
         "model": model_metrics,
         "training": training_metrics,

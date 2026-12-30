@@ -1,6 +1,6 @@
 from pathlib import Path
 import json
-from typing import Tuple, Literal, List
+from typing import Tuple, Literal, List, Optional
 from dataclasses import dataclass
 from torch.utils.data import Dataset
 import numpy as np
@@ -14,6 +14,10 @@ POSES_FILENAME = "traj.txt"
 IMAGES_DIR = "results"
 MESH_SUFFIX = "_mesh.ply"
 BOUNDS_MARGIN = 1.05
+
+DEFAULT_EVAL_FRAC = 0.2
+DEFAULT_SPLIT_MODE = "periodic"
+DEFAULT_GLOBAL_EVAL_IMAGES = 24
 
 
 @dataclass
@@ -86,11 +90,17 @@ class ReconstructionDataset(Dataset):
         self,
         poses: np.ndarray,
         image_list: List[str],
-        images_path: Path
+        images_path: Path,
+        frame_indices: Optional[List[int]] = None,
     ):
         self.images_all = image_list
         self.images_root = images_path
         self.poses = poses
+        self.frame_indices = (
+            [int(i) for i in frame_indices]
+            if frame_indices is not None
+            else list(range(len(image_list)))
+        )
 
     def __len__(self):
         return len(self.images_all)
@@ -100,28 +110,17 @@ class ReconstructionDataset(Dataset):
         return self.poses[ix], np.array(pic)
 
 
-def train_eval_sets(
+def load_normalized_scene(
     scene_path: Path,
-    eval_frac: float = 0.3,
-    mode: Literal["tail", "uniform", "uniform_spaced"] = "uniform_spaced"
-) -> Tuple[Dataset, Dataset, SceneNormalization]:
+) -> Tuple[np.ndarray, List[str], Path, SceneNormalization]:
     """
-    produces train and eval datasets from given path, with camera poses
-    normalized into the [0, 1]^3 cube.
-
-    eval_frac: proportion of images in eval set
-
-    mode: image sampling mode:
-        * "tail": last {eval_frac} of images is used for evaluation
-        * "uniform": samples are randomly selected from the sequence
-        * "uniform_spaced": evaluation frames are evenly spaced across
-          the sequence (default)
-
-    returns: (train_dataset, eval_dataset, normalization) - normalization
-    maps world coordinates to the unit cube and back
+    Loads sorted frame filenames and camera poses for a Replica scene and
+    applies a single global SceneNormalization into the [0, 1]^3 unit cube.
     """
+    scene_path = Path(scene_path)
+    images_dir = scene_path / IMAGES_DIR
     images_all = sorted([
-        fname for fname in os.listdir(scene_path / IMAGES_DIR)
+        fname for fname in os.listdir(images_dir)
         if "frame" in fname
     ])
 
@@ -136,47 +135,125 @@ def train_eval_sets(
         f"to first dimension of poses array ({poses_all.shape[0]})"
     )
 
-    n = len(images_all)
-    indexes = list(range(n))
+    return poses_all, images_all, images_dir, normalization
 
-    if mode == "uniform":
-        indexes_eval = set(
-            random.sample(indexes, int(eval_frac * n))
-        )
 
-    elif mode == "tail":
-        indexes_eval = set(
-            range(n - int(n * eval_frac), n)
-        )
+def compute_global_split_indices(
+    num_frames: int,
+    eval_frac: float = DEFAULT_EVAL_FRAC,
+    mode: Literal["periodic", "uniform_spaced", "tail", "uniform"] = DEFAULT_SPLIT_MODE,
+) -> Tuple[List[int], List[int]]:
+    """
+    Compute a single global train/eval split on the full trajectory before
+    any multi-robot partitioning.
 
+    Modes:
+        * "periodic": deterministic periodic hold-out (e.g., eval_frac=0.2
+          holds out every 5th frame: [4, 9, 14, ...], 4 train / 1 eval).
+        * "uniform_spaced": evenly spaced frames via np.linspace.
+        * "tail": last `eval_frac` proportion of frames.
+        * "uniform": random sample without replacement.
+    """
+    if num_frames < 2:
+        raise ValueError(f"num_frames must be >= 2, got {num_frames}")
+    if not (0.0 < eval_frac < 1.0):
+        raise ValueError(f"eval_frac must be in (0, 1), got {eval_frac}")
+
+    indexes = list(range(num_frames))
+
+    if mode == "periodic":
+        stride = round(1.0 / eval_frac)
+        if stride >= 2 and abs(eval_frac - 1.0 / stride) < 1e-6:
+            indexes_eval = [i for i in range(num_frames) if (i + 1) % stride == 0]
+        else:
+            num_eval = max(1, min(num_frames - 1, int(round(num_frames * eval_frac))))
+            indexes_eval = sorted(
+                set(np.linspace(0, num_frames - 1, num=num_eval, dtype=int).tolist())
+            )
     elif mode == "uniform_spaced":
-        indexes_eval = set(
-            np.linspace(
-                0,
-                n - 1,
-                num=int(n * eval_frac),
-                dtype=int
-            ).tolist()
+        num_eval = max(1, min(num_frames - 1, int(num_frames * eval_frac)))
+        indexes_eval = sorted(
+            set(np.linspace(0, num_frames - 1, num=num_eval, dtype=int).tolist())
         )
-
+    elif mode == "tail":
+        num_eval = max(1, min(num_frames - 1, int(num_frames * eval_frac)))
+        indexes_eval = list(range(num_frames - num_eval, num_frames))
+    elif mode == "uniform":
+        num_eval = max(1, min(num_frames - 1, int(eval_frac * num_frames)))
+        indexes_eval = sorted(random.sample(indexes, num_eval))
     else:
         raise ValueError(
-            "mode should be 'tail', 'uniform' or 'uniform_spaced'"
+            "mode should be 'periodic', 'uniform_spaced', 'tail' or 'uniform'"
         )
 
-    indexes_train = sorted(set(indexes) - indexes_eval)
-    indexes_eval = sorted(indexes_eval)
+    eval_set = set(indexes_eval)
+    indexes_train = [i for i in indexes if i not in eval_set]
+
+    assert len(set(indexes_train) & eval_set) == 0
+    assert len(indexes_train) + len(indexes_eval) == num_frames
+
+    return indexes_train, indexes_eval
+
+
+def select_global_eval_indices(
+    global_eval_indices: List[int],
+    max_images: Optional[int] = DEFAULT_GLOBAL_EVAL_IMAGES,
+) -> List[int]:
+    """
+    Deterministically select the exact same subset of global evaluation frame
+    indices across Centralized, Independent, and Cooperative runs.
+    """
+    if len(global_eval_indices) == 0:
+        raise ValueError("No global evaluation indices available")
+
+    if max_images is None or max_images <= 0 or max_images >= len(global_eval_indices):
+        return [int(i) for i in global_eval_indices]
+
+    positions = np.unique(
+        np.linspace(0, len(global_eval_indices) - 1, max_images, dtype=int)
+    )
+    return [int(global_eval_indices[p]) for p in positions]
+
+
+def train_eval_sets(
+    scene_path: Path,
+    eval_frac: float = DEFAULT_EVAL_FRAC,
+    mode: Literal["periodic", "uniform_spaced", "tail", "uniform"] = DEFAULT_SPLIT_MODE,
+) -> Tuple[Dataset, Dataset, SceneNormalization]:
+    """
+    produces train and eval datasets from given path, with camera poses
+    normalized into the [0, 1]^3 cube.
+
+    eval_frac: proportion of images in eval set
+
+    mode: image sampling mode:
+        * "periodic": deterministic periodic hold-out (default; 80/20 -> every 5th frame)
+        * "uniform_spaced": evaluation frames evenly spaced via linspace
+        * "tail": last {eval_frac} of images is used for evaluation
+        * "uniform": samples are randomly selected from the sequence
+
+    returns: (train_dataset, eval_dataset, normalization) - normalization
+    maps world coordinates to the unit cube and back
+    """
+    poses_all, images_all, images_dir, normalization = load_normalized_scene(scene_path)
+    indexes_train, indexes_eval = compute_global_split_indices(
+        len(images_all),
+        eval_frac=eval_frac,
+        mode=mode,
+    )
 
     return (
         ReconstructionDataset(
             poses_all[indexes_train],
             [images_all[ix] for ix in indexes_train],
-            scene_path / IMAGES_DIR
+            images_dir,
+            frame_indices=indexes_train,
         ),
         ReconstructionDataset(
             poses_all[indexes_eval],
             [images_all[ix] for ix in indexes_eval],
-            scene_path / IMAGES_DIR
+            images_dir,
+            frame_indices=indexes_eval,
         ),
-        normalization
+        normalization,
     )

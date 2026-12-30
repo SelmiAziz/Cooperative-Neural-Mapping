@@ -53,7 +53,7 @@ def evaluate(
 
     net.eval()
 
-    if len(eval_data) == 0 or max_images <= 0:
+    if len(eval_data) == 0:
         raise ValueError("No evaluation images selected")
 
     lpips_metric = lpips.LPIPS(net="alex").to(device)
@@ -62,11 +62,22 @@ def evaluate(
     results = []
     renders = []
 
-    indexes = np.linspace(
-        0,
-        len(eval_data) - 1,
-        min(max_images, len(eval_data)),
-        dtype=int
+    if max_images is None or max_images <= 0 or max_images >= len(eval_data):
+        indexes = np.arange(len(eval_data), dtype=int)
+    else:
+        indexes = np.unique(
+            np.linspace(
+                0,
+                len(eval_data) - 1,
+                min(max_images, len(eval_data)),
+                dtype=int
+            )
+        )
+
+    frame_indices = getattr(
+        eval_data,
+        "frame_indices",
+        list(range(len(eval_data)))
     )
 
     for idx in tqdm(indexes, desc="Evaluation"):
@@ -92,8 +103,10 @@ def evaluate(
         if pred.shape != target.shape:
             raise ValueError("Prediction and target shapes differ")
 
+        orig_frame = int(frame_indices[int(idx)])
+
         results.append({
-            "frame": int(idx),
+            "frame": orig_frame,
             "psnr": compute_psnr(pred, target),
             "ssim": compute_ssim(pred, target),
             "lpips": compute_lpips(
@@ -105,13 +118,14 @@ def evaluate(
         })
 
         renders.append({
-            "frame": int(idx),
+            "frame": orig_frame,
             "prediction": pred,
             "ground_truth": target
         })
 
     summary = {
         "num_images": len(results),
+        "selected_eval_frames": [r["frame"] for r in results],
         "psnr": float(np.mean([r["psnr"] for r in results])),
         "ssim": float(np.mean([r["ssim"] for r in results])),
         "lpips": float(np.mean([r["lpips"] for r in results]))

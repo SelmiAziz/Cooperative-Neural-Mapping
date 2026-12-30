@@ -1,11 +1,11 @@
-"""Round-based distributed cooperative training loop for multi-robot mapping."""
+"""Round-based distributed cooperative training loop (C-ADMM / DiNNO style)."""
 
 from __future__ import annotations
 
 import math
 import random
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 import torch
 from torch import nn
@@ -41,9 +41,17 @@ def train_cooperative(
     sampling_mode: str = "occupancy",
     occupancy_grids: Optional[List] = None,
     rays_per_iteration: int = 1000,
-    sync_every: int = 50,
+    sync_every: int = 100,
+    shared_init: bool = True,
 ) -> Tuple[List[List[dict]], List[dict]]:
-    """Train N robot models cooperatively via periodic consensus rounds.
+    """Train N robot models cooperatively via C-ADMM communication rounds.
+
+    Follows DiNNO Algorithm 1 ordering for C-ADMM / penalty modes:
+        communicate theta^r -> update dual p^{r+1} & midpoint m^r
+        -> run B local optimizer steps for theta^{r+1}.
+
+    When `shared_init=True`, round 0 starts immediately with identical weights
+    and zero dual variables (no redundant init communication).
 
     Returns:
         per_robot_hist: List of per-epoch metric dicts for each robot.
@@ -88,7 +96,14 @@ def train_cooperative(
     per_robot_hist: List[List[dict]] = [[] for _ in range(num_robots)]
     consensus_hist: List[dict] = []
 
+    if not shared_init:
+        coordinator.synchronize(models, count_comm=True)
+
     for r in (pbar := trange(num_rounds, desc="Cooperative rounds")):
+        # DiNNO / C-ADMM ordering: sync & dual update before primal steps (r > 0)
+        if r > 0 and coordinator.mode != "fedavg":
+            coordinator.synchronize(models, count_comm=True)
+
         round_mse = []
         round_cons = []
 
@@ -176,9 +191,15 @@ def train_cooperative(
                         "mse_loss": epoch_mse[i] / n_batches,
                         "consensus_loss": epoch_cons[i] / n_batches,
                         "total_loss": epoch_total[i] / n_batches,
+                        "total_samples": epoch_samples[i],
+                        "total_rays": epoch_rays[i],
+                        "samples_per_ray": avg_samples_per_ray,
                         "avg_samples_per_ray": avg_samples_per_ray,
                         "sample_reduction_percent": reduction_percent,
                     }
+                    if sampling_mode == "occupancy" and occ_grid is not None:
+                        record["occupancy_ratio"] = occ_grid.occupancy_ratio()
+
                     per_robot_hist[i].append(record)
                     completed_epochs[i] += 1
 
@@ -193,27 +214,50 @@ def train_cooperative(
                         save_checkpoint(
                             net,
                             optim,
-                            ep_idx + 1,
+                            ep_idx,
                             per_robot_hist[i],
                             ckpt_path,
                             occupancy_grid=occ_grid,
                             sampling_mode=sampling_mode,
                         )
 
-        # Synchronize weights across the communication graph
-        sync_stats = coordinator.synchronize(models)
-        sync_stats["mean_mse_loss"] = (
+        # For FedAvg, average neighbor weights after each round's local steps
+        if coordinator.mode == "fedavg":
+            sync_stats = coordinator.synchronize(models, count_comm=True)
+            round_stats = {
+                "round": r + 1,
+                "rounds_synced": coordinator.rounds_completed,
+                "cumulative_comm_bytes": sync_stats["cumulative_comm_bytes"],
+                "cumulative_messages": sync_stats["cumulative_messages"],
+                "cumulative_broadcast_bytes": sync_stats["cumulative_broadcast_bytes"],
+                "consensus_error_l2": sync_stats["consensus_error_l2"],
+                "max_pairwise_l2": sync_stats["max_pairwise_l2"],
+                "dual_norm_mean": sync_stats["dual_norm_mean"],
+            }
+        else:
+            round_stats = {
+                "round": r + 1,
+                "rounds_synced": coordinator.rounds_completed,
+                "cumulative_comm_bytes": coordinator.total_comm_bytes,
+                "cumulative_messages": coordinator.total_messages_sent,
+                "cumulative_broadcast_bytes": coordinator.total_broadcast_bytes,
+                "consensus_error_l2": coordinator.compute_consensus_error(models),
+                "max_pairwise_l2": coordinator.compute_max_pairwise_error(models),
+                "dual_norm_mean": coordinator.compute_dual_norm_mean(),
+            }
+
+        round_stats["mean_mse_loss"] = (
             sum(round_mse) / len(round_mse) if round_mse else 0.0
         )
-        sync_stats["mean_cons_loss"] = (
+        round_stats["mean_cons_loss"] = (
             sum(round_cons) / len(round_cons) if round_cons else 0.0
         )
-        consensus_hist.append(sync_stats)
+        consensus_hist.append(round_stats)
 
         pbar.set_postfix(
-            mse=f"{sync_stats['mean_mse_loss']:.4f}",
-            cons_l2=f"{sync_stats['consensus_error_l2']:.3f}",
-            comm_mb=f"{sync_stats['cumulative_comm_bytes'] / (1024**2):.2f}",
+            mse=f"{round_stats['mean_mse_loss']:.4f}",
+            cons_l2=f"{round_stats['consensus_error_l2']:.3f}",
+            comm_mb=f"{round_stats['cumulative_comm_bytes'] / (1024**2):.2f}",
         )
 
     return per_robot_hist, consensus_hist

@@ -10,10 +10,16 @@ from torch.utils.data import DataLoader
 from neural_mapping.datasets.download import download_replica
 from neural_mapping.datasets.occupancy_sampling import OccupancyGrid
 from neural_mapping.datasets.partition import (
+    DEFAULT_BOUNDARY_K,
     SUPPORTED_NUM_ROBOTS,
     partition_replica_dataset,
 )
-from neural_mapping.datasets.replica import get_cam_params
+from neural_mapping.datasets.replica import (
+    DEFAULT_EVAL_FRAC,
+    DEFAULT_GLOBAL_EVAL_IMAGES,
+    DEFAULT_SPLIT_MODE,
+    get_cam_params,
+)
 from neural_mapping.evaluation_independent import (
     evaluate_independent,
     plot_multi_robot_training_loss,
@@ -37,17 +43,17 @@ from neural_mapping.visualization import (
 ROOT = Path(__file__).resolve().parent
 DATA_DIR = ROOT / "data"
 
-NUM_ROBOTS = 2
+NUM_ROBOTS = 4
 SCENE = "office0"
 SEED = 2137
 EPOCHS = 5
 DEVICE = "cuda"
 RESUME = False
 
-EVAL_FRAC = 0.3
-BOUNDARY_WINDOW = 25
-MAX_EVAL_IMAGES = 5
-MAX_BOUNDARY_EVAL_IMAGES = 6
+EVAL_FRAC = DEFAULT_EVAL_FRAC
+SPLIT_MODE = DEFAULT_SPLIT_MODE
+BOUNDARY_K = DEFAULT_BOUNDARY_K
+MAX_EVAL_IMAGES = DEFAULT_GLOBAL_EVAL_IMAGES
 CHUNK_SIZE = 1024
 RAYS_PER_ITERATION = 1000
 
@@ -106,6 +112,15 @@ def parse_args():
         default=SAMPLING_MODE,
         choices=("uniform", "occupancy"),
     )
+    parser.add_argument("--eval-frac", type=float, default=EVAL_FRAC)
+    parser.add_argument(
+        "--split-mode",
+        type=str,
+        default=SPLIT_MODE,
+        choices=("periodic", "uniform_spaced", "tail", "uniform"),
+    )
+    parser.add_argument("--boundary-k", type=int, default=BOUNDARY_K)
+    parser.add_argument("--max-eval-images", type=int, default=MAX_EVAL_IMAGES)
     return parser.parse_args()
 
 
@@ -118,24 +133,31 @@ def main():
     device = args.device
     resume = args.resume
     sampling_mode = args.sampling_mode
+    eval_frac = args.eval_frac
+    split_mode = args.split_mode
+    boundary_k = args.boundary_k
+    max_eval_images = args.max_eval_images
 
     random.seed(seed)
     torch.manual_seed(seed)
     np.random.seed(seed)
 
     checkpoint_root = (
-        ROOT / "checkpoints" / "independent" / sampling_mode / f"n{num_robots}"
+        ROOT / "checkpoints" / "independent" / sampling_mode / split_mode / f"n{num_robots}"
     )
     results_root = (
-        ROOT / "results" / "independent" / sampling_mode / f"n{num_robots}"
+        ROOT / "results" / "independent" / sampling_mode / split_mode / f"n{num_robots}"
     )
     checkpoint_root.mkdir(parents=True, exist_ok=True)
     results_root.mkdir(parents=True, exist_ok=True)
 
     print("=== Independent Multi-Robot Neural Mapping ===")
-    print(f"Robots: {num_robots} | Scene: {scene} | Sampling: {sampling_mode}")
+    print(
+        f"Robots: {num_robots} | Scene: {scene} | Sampling: {sampling_mode} | "
+        f"Split: {split_mode} ({eval_frac:.2f}) | Boundary K: {boundary_k}"
+    )
 
-    # [1] Dataset preparation and partitioning
+    # [1] Dataset preparation and global-first partitioning
     print("\n[1] Dataset preparation and partitioning")
     ds_path = download_replica(DATA_DIR)
     cam_config = get_cam_params(ds_path)
@@ -143,12 +165,20 @@ def main():
     partitioned = partition_replica_dataset(
         scene_path=ds_path / scene,
         num_robots=num_robots,
-        eval_frac=EVAL_FRAC,
-        boundary_window=BOUNDARY_WINDOW,
+        eval_frac=eval_frac,
+        split_mode=split_mode,
+        boundary_k=boundary_k,
     )
 
-    print(f"Total frames: {partitioned.total_frames}")
-    print(f"Boundary eval frames: {len(partitioned.boundary_indices)}")
+    print(
+        f"Total frames: {partitioned.total_frames} | "
+        f"Global train: {len(partitioned.global_train_indices)} | "
+        f"Global eval: {len(partitioned.global_eval_indices)}"
+    )
+    print(
+        f"Boundaries: {len(partitioned.boundaries)} "
+        f"(K={partitioned.boundary_k} before + K={partitioned.boundary_k} after each)"
+    )
     for robot in partitioned.robots:
         print(
             f"  Robot {robot.robot_id}: "
@@ -157,7 +187,7 @@ def main():
         )
 
     # [2] Sequential independent training
-    print("\n[2] Independent training")
+    print("\n[2] Sequential independent training")
     models = []
     occupancy_grids = []
     histories = []
@@ -165,7 +195,7 @@ def main():
 
     for robot in partitioned.robots:
         rid = robot.robot_id
-        print(f"\n--- Training Robot {rid}/{num_robots - 1} ---")
+        print(f"\n--- Training Robot {rid} / {num_robots - 1} ---")
 
         robot_ckpt_dir = checkpoint_root / f"robot_{rid}"
         robot_res_dir = results_root / f"robot_{rid}"
@@ -240,18 +270,21 @@ def main():
         histories.append(hist)
         robot_reports[f"robot_{rid}"] = robot_report
 
-    plot_multi_robot_training_loss(histories, results_root)
+    plot_multi_robot_training_loss(
+        histories,
+        results_root,
+        title=f"Independent Training Loss ({num_robots} Robots)",
+    )
 
-    # [3] Cross-robot and boundary evaluation
-    print("\n[3] Cross-robot and boundary evaluation")
+    # [3] Cross-robot, per-robot, symmetric boundary, and oracle global evaluation
+    print("\n[3] Cross-robot, boundary, and oracle global evaluation")
     eval_start = start_measurement(device)
     eval_output = evaluate_independent(
         models=models,
         occupancy_grids=occupancy_grids,
         partitioned=partitioned,
         cam_config=cam_config,
-        max_images_per_robot=MAX_EVAL_IMAGES,
-        max_boundary_images=MAX_BOUNDARY_EVAL_IMAGES,
+        max_global_eval_images=max_eval_images,
         chunk_size=CHUNK_SIZE,
         device=device,
         sampling_mode=sampling_mode,
@@ -282,10 +315,10 @@ def main():
             "epochs": epochs,
             "resume": resume,
             "sampling": sampling_mode,
-            "eval_frac": EVAL_FRAC,
-            "boundary_window": BOUNDARY_WINDOW,
-            "max_eval_images_per_robot": MAX_EVAL_IMAGES,
-            "max_boundary_eval_images": MAX_BOUNDARY_EVAL_IMAGES,
+            "eval_frac": eval_frac,
+            "split_mode": split_mode,
+            "boundary_k": boundary_k,
+            "max_global_eval_images": max_eval_images,
             "rays_per_iteration": RAYS_PER_ITERATION,
             "chunk_size": CHUNK_SIZE,
             "gpu": gpu_name,
@@ -294,15 +327,44 @@ def main():
         "robots": robot_reports,
         "evaluation": {
             "matrices": eval_output["matrices"],
+            "per_robot": eval_output["per_robot"],
             "aggregate": eval_output["aggregate"],
+            "oracle_global": eval_output["oracle_global"],
+            "boundary_evaluation": eval_output["boundary_evaluation"],
+            "selected_global_eval_frames": eval_output["selected_global_eval_frames"],
             "selected_eval_frames": eval_output["selected_eval_frames"],
-            "selected_boundary_frames": eval_output["selected_boundary_frames"],
             **eval_runtime,
         },
     }
 
     save_metrics(experiment_metrics, results_root)
-    print(json.dumps(experiment_metrics["evaluation"]["aggregate"], indent=4))
+
+    agg = eval_output["aggregate"]
+    og = agg["oracle_global"]
+    print("\n=== Independent Summary ===")
+    print(
+        f"Diagonal mean        : PSNR={agg['diagonal_mean']['psnr']:.2f} dB | "
+        f"SSIM={agg['diagonal_mean']['ssim']:.4f} | LPIPS={agg['diagonal_mean']['lpips']:.4f}"
+    )
+    print(
+        f"Off-diag mean        : PSNR={agg['off_diagonal_mean']['psnr']:.2f} dB | "
+        f"SSIM={agg['off_diagonal_mean']['ssim']:.4f} | LPIPS={agg['off_diagonal_mean']['lpips']:.4f}"
+    )
+    print(
+        f"All-robots global avg: PSNR={agg['all_robots_global_mean']['psnr']:.2f} dB | "
+        f"SSIM={agg['all_robots_global_mean']['ssim']:.4f} | LPIPS={agg['all_robots_global_mean']['lpips']:.4f}"
+    )
+    print(
+        f"Oracle global (optimistic upper bound): "
+        f"PSNR={og['psnr']:.2f} dB | SSIM={og['ssim']:.4f} | LPIPS={og['lpips']:.4f} "
+        f"(boundary frames={og['num_boundary_frames']}/{og['num_images']})"
+    )
+    if "boundary_mean" in agg:
+        bm = agg["boundary_mean"]
+        print(
+            f"Boundary mean        : PSNR={bm['psnr']:.2f} dB | "
+            f"SSIM={bm['ssim']:.4f} | LPIPS={bm['lpips']:.4f}"
+        )
     print("\nIndependent multi-robot pipeline completed successfully!")
 
 
